@@ -24,10 +24,13 @@
 //    the first unknown cell of the line with fewest unknowns, copy-on-
 //    branch (the board is tiny, copying is cheap), shallow probing
 //    only, value order by trial propagation size.
-//  - Two rounds, smallest first: round 1 gives every puzzle a soft
+//  - Four rounds, smallest first: round 1 gives every puzzle a soft
 //    work budget and skips past it; round 2 spends the remaining
-//    shared work budget on the unsolved puzzles with the branch value
-//    order flipped. All budgets are work counters, never wall time.
+//    shared work budget on the unsolved small/mid puzzles with the
+//    branch value order flipped. Rounds 3-4 (r2) try the unsolved big
+//    puzzles with whole-row placement DFS, then min-conflicts with
+//    whole-row re-placement moves, each on its own try/step budget.
+//    All budgets are work counters, never wall time.
 //  - Any clue-satisfying grid scores, so we stop at the first complete
 //    solution. Unsolved puzzles still get a legal grid (unknown cells
 //    written as '.').
@@ -557,6 +560,444 @@ function solvePuzzle(puzzle, budget, opts) {
 }
 
 // ---------------------------------------------------------------------------
+// r2 engines — only for puzzles the v1 pipeline leaves unsolved (the big
+// 60-70 tier). Measured on practice before writing them:
+//   * After v1 propagation ~4000/4400 cells stay unknown and the least
+//     constrained row still has ~7.5e4 placements (median ~1e8), so whole-
+//     line enumeration at the root is hopeless without pruning; the filter
+//     below (column block continuations force later rows) passes only
+//     0.1-10% of sampled placements, and full propagation survives only
+//     ~1 in 200k samples on i007 — route A is a bounded lottery ticket,
+//     not a solver for these puzzles.
+//   * Single-cell min-conflicts stalls at cost ~712 in 30k steps; whole-
+//     row re-placement moves reach ~364 (same cost function), so route B
+//     uses row moves.
+// Both engines are deterministic: fixed-seed xoshiro128**, budgets counted
+// in tries / steps, no clock, no Math.random. A grid is accepted only
+// after verifyGrid() checks every clue, so a failed engine can never
+// corrupt a v1 result.
+// ---------------------------------------------------------------------------
+
+function makeRng(s0, s1, s2, s3) {
+  let a = s0 >>> 0, b = s1 >>> 0, c = s2 >>> 0, d = s3 >>> 0;
+  const rotl = function (x, k) { return ((x << k) | (x >>> (32 - k))) >>> 0; };
+  return function () {
+    const res = (rotl((b * 5) >>> 0, 7) * 9) >>> 0;
+    const t = (b << 9) >>> 0;
+    c ^= a; d ^= b; b ^= c; a ^= d; c ^= t; d = rotl(d, 11);
+    return res >>> 0;
+  };
+}
+
+// Counting DP table for one line: C[i][b] = # placements of the first b
+// blocks inside the first i cells consistent with `line` (Number, capped).
+function countTable(line, clue) {
+  const n = line.length, m = clue.length, W = m + 1, CAP = 1e12;
+  const C = new Float64Array((n + 1) * W);
+  C[0] = 1;
+  for (let i = 1; i <= n; i++) C[i * W] = (line[i - 1] !== FILLED) ? C[(i - 1) * W] : 0;
+  for (let b = 1; b <= m; b++) {
+    const len = clue[b - 1];
+    for (let i = 1; i <= n; i++) {
+      let v = 0;
+      if (line[i - 1] !== FILLED) v += C[(i - 1) * W + b];
+      const s = i - len;
+      if (s >= 0) {
+        let ok = true;
+        for (let k = s; k < i; k++) { if (line[k] === EMPTY) { ok = false; break; } }
+        if (ok && (s === 0 || line[s - 1] !== FILLED)) {
+          const prev = (b === 1) ? s : s - 1;
+          if (prev >= 0) v += C[prev * W + b - 1];
+        }
+      }
+      C[i * W + b] = Math.min(CAP, v);
+    }
+  }
+  return { C: C, total: C[n * W + m], n: n, m: m, W: W };
+}
+
+// Uniform sample of a placement consistent with `line`, from a countTable.
+function sampleFromTable(tab, line, clue, rng) {
+  const C = tab.C, total = tab.total, n = tab.n, m = tab.m, W = tab.W;
+  if (total === 0) return null;
+  const totBig = BigInt(Math.floor(total));
+  let rank = Number(((BigInt(rng()) << 32n) | BigInt(rng())) % totBig);
+  const pl = new Int8Array(n);
+  let i = n, b = m;
+  while (b > 0) {
+    const len = clue[b - 1];
+    const emptyCount = (line[i - 1] !== FILLED) ? C[(i - 1) * W + b] : 0;
+    if (rank < emptyCount) { i--; continue; }
+    rank -= emptyCount;
+    const s = i - len;
+    for (let k = s; k < i; k++) pl[k] = 1;
+    i = (b === 1) ? s : s - 1;
+    b--;
+  }
+  return pl;
+}
+
+// One step of a column's block automaton. State [b, run]: b blocks
+// completed (the current block counts once it starts), run = length of the
+// current block so far (0 = in a gap). Returns the new state or null.
+function advColState(clue, b, run, v) {
+  if (v === 1) {
+    if (run === 0) {
+      if (b >= clue.length) return null;
+      return [b + 1, 1];
+    }
+    if (b < 1 || run + 1 > clue[b - 1]) return null;
+    return [b, run + 1];
+  }
+  if (run > 0) {
+    if (run !== clue[b - 1]) return null;
+    return [b, 0];
+  }
+  return [b, 0];
+}
+
+// Route A filter: a candidate placement `pl` for row k is rejected when a
+// column's block continuation forces cells in a later row that its clue
+// cannot cover. The continuation of a block with rem cells left forces
+// rows k+1..k+rem filled and row k+rem+1 empty. Returns the new column
+// states, or null.
+function rowFilter(pl, colStates, s, k, puzzle) {
+  const W = puzzle.width, H = puzzle.height;
+  const newStates = new Array(W);
+  const forced = new Map();
+  for (let c = 0; c < W; c++) {
+    const st = colStates[c];
+    const ns = advColState(puzzle.cols[c], st[0], st[1], pl[c]);
+    if (ns === null) return null;
+    newStates[c] = ns;
+    if (ns[1] > 0) {
+      const L = puzzle.cols[c][ns[0] - 1];
+      const rem = L - ns[1];
+      for (let r = k + 1; r <= k + rem && r < H; r++) {
+        let f = forced.get(r);
+        if (f === undefined) { f = new Int8Array(W); forced.set(r, f); }
+        f[c] = 1;
+      }
+      const sep = k + rem + 1;
+      if (sep < H) {
+        let f = forced.get(sep);
+        if (f === undefined) { f = new Int8Array(W); forced.set(sep, f); }
+        f[c] = 2;
+      }
+    }
+  }
+  const rows = Array.from(forced.keys());
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const f = forced.get(r);
+    const line = rowLine(s, r);
+    for (let c = 0; c < W; c++) {
+      if (f[c] === 1) {
+        if (line[c] === EMPTY) return null;
+        line[c] = FILLED;
+      } else if (f[c] === 2) {
+        if (line[c] === FILLED) return null;
+        line[c] = EMPTY;
+      }
+    }
+    if (countTable(line, puzzle.rows[r]).total === 0) return null;
+  }
+  return newStates;
+}
+
+// Check a complete grid against every row and column clue.
+function verifyGrid(grid, puzzle) {
+  const W = puzzle.width, H = puzzle.height;
+  for (let r = 0; r < H; r++) {
+    let run = 0, bi = 0;
+    for (let c = 0; c <= W; c++) {
+      const v = (c < W) ? (grid[r * W + c] === FILLED ? 1 : 0) : 0;
+      if (v === 1) run++;
+      else if (run > 0) {
+        if (bi >= puzzle.rows[r].length || puzzle.rows[r][bi] !== run) return false;
+        bi++; run = 0;
+      }
+    }
+    if (bi !== puzzle.rows[r].length) return false;
+  }
+  for (let c = 0; c < W; c++) {
+    let run = 0, bi = 0;
+    for (let r = 0; r <= H; r++) {
+      const v = (r < H) ? (grid[r * W + c] === FILLED ? 1 : 0) : 0;
+      if (v === 1) run++;
+      else if (run > 0) {
+        if (bi >= puzzle.cols[c].length || puzzle.cols[c][bi] !== run) return false;
+        bi++; run = 0;
+      }
+    }
+    if (bi !== puzzle.cols[c].length) return false;
+  }
+  return true;
+}
+
+// Route A: whole-row placement DFS. Rows are placed top to bottom; each
+// row's placements are sampled uniformly (deduped) from its counting DP,
+// filtered by rowFilter, then placed + propagated; contradiction
+// backtracks. Returns a verified grid, or null when the try budget runs out.
+function rowDfsSolve(puzzle, maxTries, maxSamplesPerNode, rng) {
+  const W = puzzle.width, H = puzzle.height;
+  const allCols = [];
+  for (let c = 0; c < W; c++) allCols.push(c);
+  let tries = 0;
+  let aborted = false;
+  const s0 = makeSolver(puzzle, 1000000000, { flipOrder: false });
+  const st0 = propagate(s0);
+  if (st0 === 'solved') return s0.grid;
+  if (st0 === 'contradiction' || st0 === 'aborted') return null;
+  const initStates = [];
+  for (let c = 0; c < W; c++) initStates.push([0, 0]);
+  function dfs(s, k, colStates) {
+    if (aborted) return null;
+    if (s.unk === 0) return s.grid;
+    while (k < H && s.unkRow[k] === 0) {
+      const line = rowLine(s, k);
+      for (let c = 0; c < W; c++) {
+        const ns = advColState(puzzle.cols[c], colStates[c][0], colStates[c][1], line[c] === FILLED ? 1 : 0);
+        if (ns === null) return null;
+        colStates[c] = ns;
+      }
+      k++;
+    }
+    if (k >= H) return s.unk === 0 ? s.grid : null;
+    const line = rowLine(s, k);
+    const tab = countTable(line, puzzle.rows[k]);
+    if (tab.total === 0) return null;
+    const seen = new Set();
+    for (let t = 0; t < maxSamplesPerNode; t++) {
+      if (tries >= maxTries) { aborted = true; return null; }
+      const pl = sampleFromTable(tab, line, puzzle.rows[k], rng);
+      if (pl === null) return null;
+      let h1 = 0, h2 = 0;
+      for (let c = 0; c < W; c++) { h1 = (h1 * 31 + pl[c]) >>> 0; h2 = (h2 * 17 + pl[c] + 1) >>> 0; }
+      const key = h1 + ':' + h2;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tries++;
+      const ncs = rowFilter(pl, colStates, s, k, puzzle);
+      if (ncs === null) continue;
+      const child = copySolver(s);
+      child.budget = 1000000000;
+      for (let c = 0; c < W; c++) {
+        if (child.grid[k * W + c] === UNKNOWN) {
+          child.grid[k * W + c] = pl[c] ? FILLED : EMPTY;
+          child.unkRow[k]--; child.unkCol[c]--; child.unk--;
+        }
+      }
+      const st = propagate(child, [k], allCols);
+      if (st === 'contradiction' || st === 'aborted') continue;
+      if (st === 'solved') return child.grid;
+      const found = dfs(child, k + 1, ncs);
+      if (found !== null) return found;
+      if (aborted) return null;
+    }
+    return null;
+  }
+  const found = dfs(s0, 0, initStates);
+  if (found !== null && verifyGrid(found, puzzle)) return found;
+  return null;
+}
+
+// Min flips for one 0/1 line to satisfy its clue, plus a cheapest placement.
+function bestLineCost(line01, clue) {
+  const n = line01.length, m = clue.length, W = m + 1, INF = 1000000;
+  const prefE = new Int16Array(n + 1);
+  for (let i = 0; i < n; i++) prefE[i + 1] = prefE[i] + (line01[i] === 0 ? 1 : 0);
+  const F = new Int32Array((n + 1) * W);
+  const choice = new Int8Array((n + 1) * W);
+  for (let i = 0; i < F.length; i++) F[i] = INF;
+  F[0] = 0;
+  for (let i = 1; i <= n; i++) { F[i * W] = F[(i - 1) * W] + (line01[i - 1] === 1 ? 1 : 0); choice[i * W] = 0; }
+  for (let b = 1; b <= m; b++) {
+    const len = clue[b - 1];
+    for (let i = 1; i <= n; i++) {
+      let v = F[(i - 1) * W + b] + (line01[i - 1] === 1 ? 1 : 0);
+      let ch = 0;
+      const s = i - len;
+      if (s >= 0) {
+        const prev = (b === 1) ? s : s - 1;
+        if (prev >= 0) {
+          const base = F[prev * W + b - 1];
+          if (base < INF) {
+            let cand = base + (prefE[i] - prefE[s]);
+            if (b > 1) cand += (line01[s - 1] === 1 ? 1 : 0);
+            if (cand < v) { v = cand; ch = 1; }
+          }
+        }
+      }
+      F[i * W + b] = v; choice[i * W + b] = ch;
+    }
+  }
+  const cost = F[n * W + m];
+  const pl = new Int8Array(n);
+  let i = n, b = m;
+  while (i > 0) {
+    if (choice[i * W + b] === 1) {
+      const len = clue[b - 1], s = i - len;
+      for (let k = s; k < i; k++) pl[k] = 1;
+      i = (b === 1) ? s : s - 1; b--;
+    } else i--;
+  }
+  return { cost: cost, placement: pl };
+}
+
+// Max-weight placement for a row: per-cell filled weight wf (empty weight
+// 0), optionally forced cell (forcedPos, forcedVal). Returns a 0/1
+// placement, or null when no placement covers the forced cell.
+function bestWeightedPlacement(n, clue, wf, forcedPos, forcedVal) {
+  const m = clue.length, W = m + 1, NEG = -1e18;
+  const pref = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) pref[i + 1] = pref[i] + wf[i];
+  const F = new Float64Array((n + 1) * W);
+  const ch = new Int8Array((n + 1) * W);
+  for (let i = 0; i < F.length; i++) F[i] = NEG;
+  F[0] = 0;
+  const emptyOk = function (i) { return forcedPos !== i || forcedVal === 0; };
+  const fillOk = function (s, e) { return forcedPos < s || forcedPos >= e || forcedVal === 1; };
+  for (let i = 1; i <= n; i++) {
+    if (emptyOk(i - 1) && F[(i - 1) * W] > NEG / 2) { F[i * W] = F[(i - 1) * W]; ch[i * W] = 0; }
+  }
+  for (let b = 1; b <= m; b++) {
+    const len = clue[b - 1];
+    for (let i = 1; i <= n; i++) {
+      let v = NEG, c = 0;
+      if (emptyOk(i - 1) && F[(i - 1) * W + b] > NEG / 2) { v = F[(i - 1) * W + b]; c = 0; }
+      const s = i - len;
+      if (s >= 0 && fillOk(s, i)) {
+        const prev = (b === 1) ? s : s - 1;
+        if (prev >= 0 && F[prev * W + b - 1] > NEG / 2) {
+          if (!(b > 1 && !emptyOk(s - 1))) {
+            const cand = F[prev * W + b - 1] + (pref[i] - pref[s]);
+            if (cand > v) { v = cand; c = 1; }
+          }
+        }
+      }
+      F[i * W + b] = v; ch[i * W + b] = c;
+    }
+  }
+  if (F[n * W + m] <= NEG / 2) return null;
+  const pl = new Int8Array(n);
+  let i = n, b = m;
+  while (i > 0) {
+    if (ch[i * W + b] === 1) {
+      const len = clue[b - 1], s = i - len;
+      for (let k = s; k < i; k++) pl[k] = 1;
+      i = (b === 1) ? s : s - 1; b--;
+    } else i--;
+  }
+  return pl;
+}
+
+// Route B: deterministic min-conflicts with whole-row re-placement moves.
+// Cost = sum over columns of min flips to satisfy the column clue (rows
+// always satisfy their clues by construction). Each step picks the worst
+// column, takes its cheapest target placement, picks a wrong row in it,
+// and re-places that row by max-weight DP (weights from column targets),
+// forced to the target value in the picked column. Simulated annealing
+// acceptance with a deterministic temperature schedule; restarts from the
+// best grid seen. Returns a verified grid, or null.
+function minConflictsSolve(puzzle, maxSteps, rng) {
+  const W = puzzle.width, H = puzzle.height;
+  const grid = new Int8Array(W * H);
+  const blank = new Int8Array(W);
+  for (let r = 0; r < H; r++) {
+    const tab = countTable(blank, puzzle.rows[r]);
+    const pl = sampleFromTable(tab, blank, puzzle.rows[r], rng);
+    if (pl === null) return null;
+    for (let c = 0; c < W; c++) grid[r * W + c] = pl[c] ? FILLED : EMPTY;
+  }
+  const colOf = function (c) {
+    const l = new Int8Array(H);
+    for (let r = 0; r < H; r++) l[r] = grid[r * W + c] === FILLED ? 1 : 0;
+    return l;
+  };
+  const colCost = new Int32Array(W);
+  const colTarget = [];
+  let total = 0;
+  for (let c = 0; c < W; c++) {
+    const b = bestLineCost(colOf(c), puzzle.cols[c]);
+    colCost[c] = b.cost; colTarget.push(b.placement); total += b.cost;
+  }
+  if (total === 0) return verifyGrid(grid, puzzle) ? grid : null;
+  let best = total, bestGrid = grid.slice(), bestSince = 0;
+  let steps = 0;
+  while (total > 0 && steps < maxSteps) {
+    steps++;
+    const T = 3.0 * (1 - steps / maxSteps) + 0.05;
+    let c = -1, bv = 0;
+    for (let j = 0; j < W; j++) { if (colCost[j] > bv) { bv = colCost[j]; c = j; } }
+    if (c < 0) break;
+    const tgt = colTarget[c];
+    const wrong = [];
+    for (let r = 0; r < H; r++) { if ((grid[r * W + c] === FILLED ? 1 : 0) !== tgt[r]) wrong.push(r); }
+    if (wrong.length === 0) break;
+    const r = wrong[rng() % wrong.length];
+    const wf = new Float64Array(W);
+    for (let j = 0; j < W; j++) {
+      const tw = 1 + colCost[j];
+      wf[j] = (colTarget[j][r] === 1 ? 1 : -1) * tw;
+    }
+    const pl = bestWeightedPlacement(W, puzzle.rows[r], wf, c, tgt[r]);
+    if (pl === null) continue;
+    const oldRow = new Int8Array(W);
+    for (let j = 0; j < W; j++) oldRow[j] = grid[r * W + j] === FILLED ? 1 : 0;
+    const changed = [];
+    for (let j = 0; j < W; j++) { if (pl[j] !== oldRow[j]) changed.push(j); }
+    if (changed.length === 0) continue;
+    for (let j = 0; j < W; j++) grid[r * W + j] = pl[j] ? FILLED : EMPTY;
+    let newTotal = total;
+    const newCosts = [];
+    for (let i = 0; i < changed.length; i++) {
+      const j = changed[i];
+      const nb = bestLineCost(colOf(j), puzzle.cols[j]);
+      newCosts.push(nb);
+      newTotal += nb.cost - colCost[j];
+    }
+    const delta = newTotal - total;
+    let accept = false;
+    if (delta <= 0) accept = true;
+    else if ((rng() / 4294967296) < Math.exp(-delta / T)) accept = true;
+    if (accept) {
+      total = newTotal;
+      for (let i = 0; i < changed.length; i++) {
+        colCost[changed[i]] = newCosts[i].cost;
+        colTarget[changed[i]] = newCosts[i].placement;
+      }
+      if (total < best) { best = total; bestGrid = grid.slice(); bestSince = steps; }
+    } else {
+      for (let j = 0; j < W; j++) grid[r * W + j] = oldRow[j] ? FILLED : EMPTY;
+    }
+    if (steps - bestSince > 1000 && steps < maxSteps) {
+      grid.set(bestGrid);
+      total = 0;
+      for (let j = 0; j < W; j++) {
+        const b = bestLineCost(colOf(j), puzzle.cols[j]);
+        colCost[j] = b.cost; colTarget[j] = b.placement; total += b.cost;
+      }
+      for (let q = 0; q < 6; q++) {
+        const rr = rng() % H;
+        const tab = countTable(blank, puzzle.rows[rr]);
+        const pl2 = sampleFromTable(tab, blank, puzzle.rows[rr], rng);
+        if (pl2 !== null) { for (let j = 0; j < W; j++) grid[rr * W + j] = pl2[j] ? FILLED : EMPTY; }
+      }
+      total = 0;
+      for (let j = 0; j < W; j++) {
+        const b = bestLineCost(colOf(j), puzzle.cols[j]);
+        colCost[j] = b.cost; colTarget[j] = b.placement; total += b.cost;
+      }
+      best = total; bestGrid = grid.slice(); bestSince = steps;
+    }
+  }
+  if (total === 0 && verifyGrid(grid, puzzle)) return grid;
+  if (best === 0 && verifyGrid(bestGrid, puzzle)) return bestGrid;
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Main: two rounds, smallest first, shared deterministic work budget.
 // ---------------------------------------------------------------------------
 
@@ -596,24 +1037,29 @@ function main() {
   // Round 1: every puzzle gets a soft per-puzzle budget; over budget we
   // skip to the next puzzle instead of burning the shared budget.
   // Mid-size puzzles get a generous cap (probing can crack them if it
-  // is allowed to finish its sweeps); the 60-70 tier gets a small cap —
-  // one probe sweep there shows whether probing moves at all, and
-  // burning more on a stalled search only starves the other puzzles.
+  // is allowed to finish its sweeps). The 60-70 tier gets only a token
+  // cap (r2 measurement: v1 leaves ~4000/4400 cells unknown there and
+  // burns ~4 s per puzzle without solving, so a bigger v1 cap only
+  // starves the other puzzles); the r2 engines in rounds 3-4 take over
+  // for the big tier with their own budgets.
   for (let i = 0; i < puzzles.length; i++) {
     const item = puzzles[i];
     const cells = item.puzzle.width * item.puzzle.height;
-    const soft = (cells < 3000) ? 25000 + 25 * cells : 30000;
+    const soft = (cells < 3000) ? 25000 + 25 * cells : 4000;
     const budget = Math.max(500, Math.min(soft, remaining()));
     const res = solvePuzzle(item.puzzle, budget, { flipOrder: false });
     spent += res.work;
     item.grid = res.grid;
     item.status = res.status;
   }
-  // Round 2: the remaining shared budget goes to the unsolved puzzles,
-  // smallest first, each taking up to 60000 work (enough to finish a
-  // probing run that round 1 cut short), with the branch value order
-  // flipped (restart strategy).
-  const unsolved = puzzles.filter(function (p) { return p.status !== 'solved'; });
+  // Round 2: the remaining shared budget goes to the unsolved small and
+  // mid-size puzzles, smallest first, each taking up to 60000 work
+  // (enough to finish a probing run that round 1 cut short), with the
+  // branch value order flipped (restart strategy). Big puzzles skip
+  // this round: v1 never came close on them, and rounds 3-4 own them.
+  const unsolved = puzzles.filter(function (p) {
+    return p.status !== 'solved' && p.puzzle.width * p.puzzle.height < 3000;
+  });
   for (let i = 0; i < unsolved.length; i++) {
     if (remaining() <= 500) break;
     const budget = Math.max(500, Math.min(60000, remaining()));
@@ -622,6 +1068,33 @@ function main() {
     spent += res.work;
     if (res.status === 'solved') {
       item.grid = res.grid;
+      item.status = 'solved';
+    }
+  }
+  // Round 3 (r2, route A): whole-row placement DFS for the unsolved big
+  // puzzles, each with its own deterministic try budget (independent of
+  // the v1 work budget above). Only a verifyGrid-checked grid replaces
+  // the v1 partial grid.
+  // Round 4 (r2, route B): deterministic min-conflicts with whole-row
+  // re-placement moves, same rule: independent step budget, verified
+  // grid only. Seeds are fixed constants plus the puzzle's position in
+  // the (deterministically sorted) list, so two runs agree byte for byte.
+  const bigUnsolved = puzzles.filter(function (p) {
+    return p.status !== 'solved' && p.puzzle.width * p.puzzle.height >= 3000;
+  });
+  for (let i = 0; i < bigUnsolved.length; i++) {
+    const item = bigUnsolved[i];
+    const rngA = makeRng((0x12345678 + i * 0x01000193) >>> 0, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35);
+    const foundA = rowDfsSolve(item.puzzle, 6000, 6000, rngA);
+    if (foundA !== null) {
+      item.grid = foundA;
+      item.status = 'solved';
+      continue;
+    }
+    const rngB = makeRng((0x87654321 + i * 0x01000193) >>> 0, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35);
+    const foundB = minConflictsSolve(item.puzzle, 3000, rngB);
+    if (foundB !== null) {
+      item.grid = foundB;
       item.status = 'solved';
     }
   }
